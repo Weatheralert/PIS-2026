@@ -1,0 +1,30 @@
+syntax = "proto3";
+
+package habit;
+
+// Идентификатор привычки
+message HabitId {
+  int32 id = 1;
+}
+
+// Метрики по привычке "Пить воду"
+message HabitMetrics {
+  int32 id = 1;
+  int32 daily_goal = 2;
+  int32 total_water = 3;
+}
+
+// Обновление по воде (для streaming)
+message WaterUpdate {
+  int32 id = 1;
+  int32 total_water = 2;
+}
+
+// gRPC-сервис HabitService (сервер — Habit Service)
+service HabitService {
+  // Получить текущие метрики по привычке
+  rpc GetHabitMetrics(HabitId) returns (HabitMetrics);
+
+  // Подписка на обновления воды (server-side streaming)
+  rpc StreamWaterUpdates(HabitId) returns (stream WaterUpdate);
+}

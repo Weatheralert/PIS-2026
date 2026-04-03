@@ -1,0 +1,382 @@
+<p align="center">Министерство образования Республики Беларусь</p>
+<p align="center">Учреждение образования</p>
+<p align="center">"Брестский Государственный технический университет"</p>
+<p align="center">Кафедра ИИТ</p>
+<br><br><br><br><br><br>
+<p align="center"><strong>Лабораторная работа №9</strong></p>
+<p align="center"><strong>По дисциплине:</strong> "Проектирование интернет-систем"</p>
+<p align="center"><strong>Тема:</strong> "Protocol Buffers и gRPC"</p>
+<br><br><br><br><br><br>
+<p align="right"><strong>Выполнил:</strong></p>
+<p align="right">Студент 3 курса</p>
+<p align="right">Группа ПО-13</p>
+<p align="right">Шибун Д.В.</p>
+<p align="right"><strong>Проверил:</strong></p>
+<p align="right">Несюк А.Н.</p>
+<br><br><br><br><br>
+<p align="center"><strong>Брест 2026</strong></p>
+
+---
+
+## Цель работы
+
+Заменить REST API на gRPC для межсервисной коммуникации.
+
+---
+
+## Вариант №21 — ЗОЖ‑трекер «Пью воду, сплю»
+Питч: система помогает пользователю отслеживать количество выпитой воды и качество сна.
+Ядро домена: Habit, DailyGoal, WaterEntry, WaterVolume, GoalValue, Timestamp.
+
+---
+
+## Ход выполнения работы
+
+## 1. Протофайлы (.proto)
+
+### request_service.proto
+```protobuf
+syntax = "proto3";
+
+package habit;
+
+// Идентификатор привычки
+message HabitId {
+  int32 id = 1;
+}
+
+// Метрики по привычке "Пить воду"
+message HabitMetrics {
+  int32 id = 1;
+  int32 daily_goal = 2;
+  int32 total_water = 3;
+}
+
+// Обновление по воде (для streaming)
+message WaterUpdate {
+  int32 id = 1;
+  int32 total_water = 2;
+}
+
+// gRPC-сервис HabitService (сервер — Habit Service)
+service HabitService {
+  // Получить текущие метрики по привычке
+  rpc GetHabitMetrics(HabitId) returns (HabitMetrics);
+
+  // Подписка на обновления воды (server-side streaming)
+  rpc 
+```
+---
+## 2. gRPC Server (Habit Service)
+
+### Реализованные методы:
+- **GetHabitMetrics** — получить текущие метрики привычки  
+- **StreamWaterUpdates** — поток обновлений воды (server‑side streaming)
+
+### Код сервера (`grpc/server.py`)
+```python
+import time
+from concurrent import futures
+from typing import Dict
+
+import grpc
+
+import request_service_pb2 as pb2
+import request_service_pb2_grpc as pb2_grpc
+
+
+class HabitStore:
+    def __init__(self) -> None:
+        self._data: Dict[int, Dict[str, int]] = {
+            1: {"daily_goal": 2000, "total_water": 1200},
+            2: {"daily_goal": 1500, "total_water": 800},
+        }
+
+    def get_metrics(self, habit_id: int):
+        return self._data.get(habit_id)
+
+    def simulate_updates(self, habit_id: int):
+        metrics = self._data.get(habit_id)
+        if metrics is None:
+            return
+        for _ in range(5):
+            metrics["total_water"] += 100
+            yield metrics
+            time.sleep(0.5)
+
+
+store = HabitStore()
+
+
+class HabitServiceServicer(pb2_grpc.HabitServiceServicer):
+    def GetHabitMetrics(self, request, context):
+        habit_id = request.id
+        metrics = store.get_metrics(habit_id)
+        if metrics is None:
+            context.set_code(grpc.StatusCode.NOT_FOUND)
+            context.set_details("Habit not found")
+            return pb2.HabitMetrics()
+        return pb2.HabitMetrics(
+            id=habit_id,
+            daily_goal=metrics["daily_goal"],
+            total_water=metrics["total_water"],
+        )
+
+    def StreamWaterUpdates(self, request, context):
+        habit_id = request.id
+        metrics = store.get_metrics(habit_id)
+        if metrics is None:
+            context.set_code(grpc.StatusCode.NOT_FOUND)
+            context.set_details("Habit not found")
+            return
+        for m in store.simulate_updates(habit_id):
+            yield pb2.WaterUpdate(
+                id=habit_id,
+                total_water=m["total_water"],
+            )
+
+
+def serve(port: int = 50051):
+    server = grpc.server(futures.ThreadPoolExecutor(max_workers=10))
+    pb2_grpc.add_HabitServiceServicer_to_server(HabitServiceServicer(), server)
+    server.add_insecure_port(f"[::]:{port}")
+    server.start()
+    print(f"[HabitService] gRPC server started on port {port}")
+    server.wait_for_termination()
+
+
+if __name__ == "__main__":
+    serve()
+```
+---
+## 3. gRPC Client (Sleep Service)
+
+### Назначение клиента
+Sleep Service выступает в роли gRPC‑клиента и обращается к Habit Service для:
+
+- получения текущих метрик по привычке «Пить воду»  
+- подписки на поток обновлений воды (server‑side streaming)
+
+Клиент использует сгенерированные классы `HabitServiceStub`, `HabitId`, `HabitMetrics`, `WaterUpdate`.
+
+---
+
+### Код клиента (`grpc/client.py`)
+
+```python
+import grpc
+
+import request_service_pb2 as pb2
+import request_service_pb2_grpc as pb2_grpc
+
+
+def get_habit_metrics(habit_id: int, host="localhost", port=50051):
+    with grpc.insecure_channel(f"{host}:{port}") as channel:
+        stub = pb2_grpc.HabitServiceStub(channel)
+        response = stub.GetHabitMetrics(pb2.HabitId(id=habit_id))
+        print(
+            f"[SleepService] Habit {response.id}: "
+            f"daily_goal={response.daily_goal}, total_water={response.total_water}"
+        )
+        return response
+
+
+def stream_water_updates(habit_id: int, host="localhost", port=50051):
+    with grpc.insecure_channel(f"{host}:{port}") as channel:
+        stub = pb2_grpc.HabitServiceStub(channel)
+        updates = stub.StreamWaterUpdates(pb2.HabitId(id=habit_id))
+        print(f"[SleepService] Subscribed to water updates for habit {habit_id}")
+        for update in updates:
+            print(
+                f"[SleepService] Update: habit={update.id}, total_water={update.total_water}"
+            )
+
+
+if __name__ == "__main__":
+    get_habit_metrics(1)
+    stream_water_updates(1)
+```
+---
+
+## 4. Server-Side Streaming
+
+### Назначение streaming‑метода
+Метод `StreamWaterUpdates` позволяет Sleep Service получать обновления о количестве выпитой воды **в реальном времени**, без повторных запросов.  
+Это классический пример **server‑side streaming**:  
+клиент делает один запрос → сервер отправляет несколько сообщений подряд.
+
+---
+
+### Сценарий работы
+
+1. Клиент вызывает `StreamWaterUpdates(HabitId)`.  
+2. Habit Service начинает генерировать обновления (например, каждые 0.5 секунды).  
+3. Каждое обновление отправляется клиенту как отдельное сообщение `WaterUpdate`.  
+4. Клиент обрабатывает поток в цикле `for update in updates:`.  
+5. Поток завершается после окончания генерации данных.
+
+---
+
+### Пример вывода клиента
+
+[SleepService] Subscribed to water updates for habit 1
+[SleepService] Update: habit=1, total_water=1300
+[SleepService] Update: habit=1, total_water=1400
+[SleepService] Update: habit=1, total_water=1500
+
+
+---
+
+### Пояснение механизма
+
+- gRPC‑сервер использует `yield` для отправки сообщений по одному.  
+- Клиент получает их в реальном времени, без задержек и без повторных запросов.  
+- Такой подход идеально подходит для метрик, мониторинга и любых real‑time данных.
+
+---
+
+### Где реализовано streaming
+
+Streaming реализован в методе сервера:
+
+```python
+def StreamWaterUpdates(self, request, context):
+    habit_id = request.id
+    metrics = store.get_metrics(habit_id)
+    if metrics is None:
+        context.set_code(grpc.StatusCode.NOT_FOUND)
+        context.set_details("Habit not found")
+        return
+    for m in store.simulate_updates(habit_id):
+        yield pb2.WaterUpdate(
+            id=habit_id,
+            total_water=m["total_water"],
+        )
+```
+
+И обрабатывается клиентом:
+```python
+updates = stub.StreamWaterUpdates(pb2.HabitId(id=habit_id))
+for update in updates:
+    print(f"[SleepService] Update: habit={update.id}, total_water={update.total_water}")
+```
+---
+
+## 5. Тестирование
+
+Для проверки корректности работы gRPC‑сервиса были написаны автоматические тесты, которые:
+
+- запускают gRPC‑сервер в отдельном потоке  
+- выполняют вызовы методов `GetHabitMetrics` и `StreamWaterUpdates`  
+- проверяют корректность ответов и обработку ошибок  
+- проверяют работу server‑side streaming
+
+Тесты используют стандартный модуль `threading` для запуска сервера и библиотеку `grpc` для клиентских вызовов.
+
+---
+
+### Код тестов (`tests/test_grpc.py`)
+
+```python
+import threading
+import time
+
+import grpc
+
+import request_service_pb2 as pb2
+import request_service_pb2_grpc as pb2_grpc
+from grpc import RpcError
+
+from server import serve
+
+
+def run_server_in_thread():
+    t = threading.Thread(target=serve, kwargs={"port": 50052}, daemon=True)
+    t.start()
+    time.sleep(0.5)  # даём серверу время подняться
+    return t
+
+
+def test_get_habit_metrics():
+    run_server_in_thread()
+    with grpc.insecure_channel("localhost:50052") as channel:
+        stub = pb2_grpc.HabitServiceStub(channel)
+        response = stub.GetHabitMetrics(pb2.HabitId(id=1))
+        assert response.id == 1
+        assert response.daily_goal > 0
+
+
+def test_get_habit_metrics_not_found():
+    run_server_in_thread()
+    with grpc.insecure_channel("localhost:50052") as channel:
+        stub = pb2_grpc.HabitServiceStub(channel)
+        try:
+            stub.GetHabitMetrics(pb2.HabitId(id=999))
+            assert False, "Expected NOT_FOUND"
+        except RpcError as e:
+            assert e.code() == grpc.StatusCode.NOT_FOUND
+
+
+def test_stream_water_updates():
+    run_server_in_thread()
+    with grpc.insecure_channel("localhost:50052") as channel:
+        stub = pb2_grpc.HabitServiceStub(channel)
+        updates = stub.StreamWaterUpdates(pb2.HabitId(id=1))
+        count = 0
+        for update in updates:
+            assert update.id == 1
+            count += 1
+            if count >= 3:
+                break
+        assert count >= 3
+```
+
+## Таблица критериев оценки
+
+| Критерий | Баллы | Выполнено |
+|----------|-------|-----------|
+| Протофайлы (.proto) | 20 | ✅ |
+| gRPC Server | 25 | ✅ |
+| gRPC Client | 20 | ✅ |
+| Streaming | 20 | ✅ |
+| Генерация кода (protoc) | 10 | ✅ |
+| Качество документации | 5 | ✅ |
+| **ИТОГО** | **100** | |
+
+---
+
+## Контрольные вопросы
+
+1. **В чём преимущество gRPC над REST?**  
+   gRPC обеспечивает более высокую производительность за счёт бинарного протокола и строгой схемы данных.  
+   Он поддерживает двунаправленный streaming, автоматическую генерацию клиентских SDK и эффективнее работает в микросервисной архитектуре, чем REST, основанный на текстовом JSON.
+
+2. **Почему Protocol Buffers быстрее JSON?**  
+   Protocol Buffers используют компактное бинарное представление данных и заранее сгенерированные классы сериализации.  
+   JSON — текстовый формат, который требует парсинга строки, что медленнее и создаёт больше накладных расходов.
+
+3. **Зачем нужен streaming в gRPC?**  
+   Streaming позволяет серверу отправлять клиенту несколько сообщений в рамках одного запроса.  
+   Это идеально для real‑time обновлений (метрики, события, мониторинг), когда данные приходят постепенно, а не одним большим ответом.
+
+---
+
+## Ссылка на репозиторий
+
+👉 **GitHub:** _[https://github.com/Weatheralert]_
+
+---
+
+## Вывод
+
+В ходе лабораторной работы был реализован обмен данными между микросервисами с использованием gRPC и Protocol Buffers.  
+Удалось заменить REST‑взаимодействие на более производительный RPC‑подход, обеспечить строгую типизацию сообщений и сократить накладные расходы на сериализацию.  
+Дополнительно был реализован server‑side streaming, позволяющий передавать обновления в реальном времени, что делает архитектуру более эффективной для задач мониторинга и работы с метриками.  
+Результаты подтверждают преимущества gRPC в современных распределённых системах.
+
+
+---
+
+**Дата выполнения:** _[31.03.2026]_  
+**Оценка:** _____________  
+**Подпись преподавателя:** _____________

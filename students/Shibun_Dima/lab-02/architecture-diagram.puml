@@ -7,7 +7,7 @@
 skinparam backgroundColor #FFFFFF
 skinparam shadowing false
 skinparam rectangle {
-    BackgroundColor<<domain>> DOMAIN_COLOR
+    BackgroundColor<<domain>> DOMAIN_COLOR69345f5eb6e380f29b752d8f
     BorderColor<<domain>> #4CAF50
     BackgroundColor<<application>> APPLICATION_COLOR
     BorderColor<<application>> #2196F3
